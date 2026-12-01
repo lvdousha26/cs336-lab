@@ -52,7 +52,9 @@ class Embedding(nn.Module):
         torch.nn.init.trunc_normal_(self.weight, mean=0, std=1, a=-3, b=3)
 
     def forward(self, token_ids:Int[torch.Tensor, '']) -> Float[torch.Tensor, '... d_model']:
-        token_ids.to(dtype=torch.int64)
+        # Indexing requires an integer tensor; .to() returns a new tensor
+        # unless converted to, so the result must be rebound.
+        token_ids = token_ids.to(dtype=torch.int64)
         return self.weight[token_ids]
 
 
@@ -72,7 +74,9 @@ class RMSNorm(nn.Module):
        
     def forward(self, x: Float[torch.Tensor, '... d_model']) -> Float[torch.Tensor, '... d_model']:
         dtype = x.dtype
-        x.to(torch.float32)
+        # Normalise in fp32 regardless of the input dtype; without rebinding,
+        # the cast is thrown away and the variance is computed in bf16.
+        x = x.to(torch.float32)
         x = x / (x.pow(2).mean(dim=-1, keepdim=True) + self.eps).sqrt()
         result = x * self.weight
         return result.to(dtype=dtype)
@@ -347,32 +351,53 @@ class TransformerLM(nn.Module):
 
         with torch.no_grad():
             for _ in range(max_token):
-                logist = self.forward(tokenize_ids, inference=True)[-1]
+                # RoPE precomputes position vectors only up to context_length,
+                # so feeding the whole history overflows the table as soon as
+                # prompt + generated reaches context_length. Keep a sliding
+                # window of the last context_length tokens.
+                context = tokenize_ids[-self.context_length:]
+                logist = self.forward(context, inference=True)[-1]
                 probs = softmax(logist / temprature, dim=-1)
 
-                if top_p:
-                    sorted_probs, indices = torch.sort(probs, dim=-1, descending=True)
-                    cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
-                    mask = (cumulative_probs > top_p)
-
-                    sorted_probs[mask] = 0.0
-                    norm_probs = sorted_probs / sorted_probs.sum(dim=-1, keepdim=True)
-                    sampled_indices = torch.multinomial(norm_probs, num_samples=1)
-
-                    tokenize_ids = torch.cat([tokenize_ids, indices[sampled_indices]], dim=-1)
-                
                 if top_k:
                     topk_values, _ = torch.topk(
                         probs,
                         min(top_k, probs.size(-1)),
                     )
                     # Get the score of the kth item that we kept---items with lower scores should be masked.
-                    threshold = topk_values[:, -1]
+                    # probs is 1-D here, so the k-th value is topk_values[-1];
+                    # indexing it as [:, -1] raises IndexError.
+                    threshold = topk_values[-1]
                     topk_mask = probs < threshold
-                    probs.masked_fill(topk_mask, float("-inf"))
-                    norm_probs = softmax(probs, dim=-1)
-                    next_token_id = torch.multinomial(norm_probs, 1)
-                    tokenize_ids = torch.cat([tokenize_ids, next_token_id], dim=-1)
+                    # masked_fill returns a new tensor: without rebinding, the
+                    # top-k filter has no effect at all.
+                    probs = probs.masked_fill(topk_mask, float("-inf"))
+                    probs = softmax(probs, dim=-1)
+
+                # top_k narrows the pool first, top_p then truncates it, which
+                # is the order the two knobs are defined in. They are separate
+                # statements (not else-if) so passing both applies both.
+                if top_p:
+                    sorted_probs, indices = torch.sort(probs, dim=-1, descending=True)
+                    cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
+                    # Keep the token that crosses the threshold: masking on the
+                    # raw cumsum drops every candidate when the largest
+                    # probability alone exceeds top_p, leaving sum() == 0 and
+                    # a NaN distribution.
+                    mask = (cumulative_probs - sorted_probs) > top_p
+                    mask[..., 0] = False
+                    sorted_probs = sorted_probs.masked_fill(mask, 0.0)
+                    norm_probs = sorted_probs / sorted_probs.sum(dim=-1, keepdim=True)
+                    sampled_indices = torch.multinomial(norm_probs, num_samples=1)
+                    # indices is 1-D (probs has no batch dimension), so the
+                    # gather yields the sampled token id directly.
+                    next_token_id = indices[sampled_indices]
+                else:
+                    # No top_p: sample from probs as it stands, which is the
+                    # plain distribution when top_k was not given either.
+                    next_token_id = torch.multinomial(probs, 1)
+
+                tokenize_ids = torch.cat([tokenize_ids, next_token_id], dim=-1)
 
 
                 if tokenize_ids[-1].item() in speicial_token_ids:

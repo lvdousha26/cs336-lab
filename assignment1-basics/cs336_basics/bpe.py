@@ -126,7 +126,10 @@ def get_chunk_pre_token_freq_worker(
     
     # Removing special tokens before pre-tokenization.
     special_token_pat = "|".join(map(re.escape, special_tokens))
-    sentences = re.split(special_token_pat, chunk)
+    # re.split("", s) splits between every character, which would turn every
+    # pre-token into a single byte. With no special tokens there is nothing to
+    # split on, so the chunk is one sentence.
+    sentences = re.split(special_token_pat, chunk) if special_token_pat else [chunk]
 
     # Pre_tokenization and count the frequency.
     pre_token_freq = dict()
@@ -155,7 +158,7 @@ def pretokenize_without_parallelizing(
         
             # Removing special tokens before pre-tokenization.
             special_token_pat = "|".join(map(re.escape, special_tokens))
-            sentences = re.split(special_token_pat, chunk)
+            sentences = re.split(special_token_pat, chunk) if special_token_pat else [chunk]
 
             # Pre_tokenization and count the frequency.
             for sentence in sentences:
@@ -259,6 +262,11 @@ def train_bpe(
     for _ in tqdm(range(vocab_size - len(vocab))):
         # print(len(pre_token_list), len(pre_token_freq), len(bytes_pair_freq), len(bytes_pair_map_to_pre_token_idx))
         # Select the highest frequncy bytes pair and record to merge list.
+        # A corpus can run out of pairs before vocab_size is reached (short
+        # text, or a vocab_size larger than the data supports); max() on the
+        # empty table would raise instead of returning the vocab built so far.
+        if not bytes_pair_freq:
+            break
         max_freq = max(bytes_pair_freq.values())
         select_bytes_pair = max([k for k, v in bytes_pair_freq.items() if v == max_freq])
         merges.append(select_bytes_pair)
@@ -274,63 +282,41 @@ def train_bpe(
             # Update the pretoken in which the bytes pair appears.
             i = 0
             new_pre_token = []
-            pos = 0
-            position_list = []
             while i < len(pre_token):
                 if i < len(pre_token) - 1 and (pre_token[i], pre_token[i+1]) == select_bytes_pair:
                     new_pre_token.append(merge_token)
-                    position_list.append(pos)
                     i += 2
                 else:
                     new_pre_token.append(pre_token[i])
                     i += 1
-                pos += 1
 
             new_pre_token = tuple(new_pre_token)
             pre_token_list[pre_token_idx] = new_pre_token
             del pre_token_freq[pre_token]
             pre_token_freq[new_pre_token] = freq
 
-            # Update the bytes pair frequency based on the merge token.
-            for pos in position_list:
-                # Consider left token and current token also be merged.
-                if pos > 0:
-                    left_token = new_pre_token[pos - 1]
-                    if merge_token == left_token:
-                        reduct_bytes_pair = (select_bytes_pair[1], select_bytes_pair[0])
-                    else:
-                        reduct_bytes_pair = (left_token, select_bytes_pair[0])
+            # Update the bytes pair frequency from the exact difference this
+            # pre-token contributes. Patching only the neighbours of each merge
+            # is wrong twice over: two adjacent merges share a boundary, which
+            # gets decremented twice, and when a neighbour is already a merged
+            # multi-byte token the "old" pair is not (last byte, first byte).
+            # A pre-token is short, so recomputing both pair sets is cheap and
+            # leaves the table identical to a full recount.
+            old_pairs = Counter(zip(pre_token, pre_token[1:]))
+            new_pairs = Counter(zip(new_pre_token, new_pre_token[1:]))
+            for pair_key, count in old_pairs.items():
+                bytes_pair_freq[pair_key] -= count * freq
+            for pair_key, count in new_pairs.items():
+                bytes_pair_freq[pair_key] += count * freq
+                bytes_pair_map_to_pre_token_idx[pair_key].add(pre_token_idx)
+            for pair_key in old_pairs:
+                if bytes_pair_freq.get(pair_key, 0) == 0:
+                    del bytes_pair_freq[pair_key]
 
-                    plus_bytes_pair = (left_token, merge_token)
-
-                    bytes_pair_freq[reduct_bytes_pair] -= freq
-                    bytes_pair_freq[plus_bytes_pair] += freq
-
-                    bytes_pair_map_to_pre_token_idx[plus_bytes_pair].add(pre_token_idx)
-
-                    if bytes_pair_freq[reduct_bytes_pair] == 0:
-                        del bytes_pair_freq[reduct_bytes_pair]
-                
-                # Consider right token and current token also be merged.
-                if pos < len(new_pre_token) - 1:
-                    right_token = new_pre_token[pos + 1]
-                    if merge_token == right_token:
-                        reduct_bytes_pair = (select_bytes_pair[1], select_bytes_pair[0])
-                    else:
-                        reduct_bytes_pair = (select_bytes_pair[1], right_token)
-
-                    plus_bytes_pair = (merge_token, right_token)
-
-                    bytes_pair_freq[reduct_bytes_pair] -= freq
-                    bytes_pair_freq[plus_bytes_pair] += freq
-                    
-                    bytes_pair_map_to_pre_token_idx[plus_bytes_pair].add(pre_token_idx)
-
-                    if bytes_pair_freq[reduct_bytes_pair] == 0:
-                        del bytes_pair_freq[reduct_bytes_pair]
-        
-        del bytes_pair_freq[select_bytes_pair]
-        del bytes_pair_map_to_pre_token_idx[select_bytes_pair]
+        # The merged pair itself is gone: every occurrence was just rewritten,
+        # and the exact accounting above already dropped it from the table.
+        bytes_pair_freq.pop(select_bytes_pair, None)
+        bytes_pair_map_to_pre_token_idx.pop(select_bytes_pair, None)
     timer.tick('merge BEP')
     timer.print_stats()
     return vocab, merges
