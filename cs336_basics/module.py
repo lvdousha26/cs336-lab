@@ -351,9 +351,32 @@ class TransformerLM(nn.Module):
 
         with torch.no_grad():
             for _ in range(max_token):
-                logist = self.forward(tokenize_ids, inference=True)[-1]
+                # RoPE precomputes position vectors only up to context_length,
+                # so feeding the whole history overflows the table as soon as
+                # prompt + generated reaches context_length. Keep a sliding
+                # window of the last context_length tokens.
+                context = tokenize_ids[-self.context_length:]
+                logist = self.forward(context, inference=True)[-1]
                 probs = softmax(logist / temprature, dim=-1)
 
+                if top_k:
+                    topk_values, _ = torch.topk(
+                        probs,
+                        min(top_k, probs.size(-1)),
+                    )
+                    # Get the score of the kth item that we kept---items with lower scores should be masked.
+                    # probs is 1-D here, so the k-th value is topk_values[-1];
+                    # indexing it as [:, -1] raises IndexError.
+                    threshold = topk_values[-1]
+                    topk_mask = probs < threshold
+                    # masked_fill returns a new tensor: without rebinding, the
+                    # top-k filter has no effect at all.
+                    probs = probs.masked_fill(topk_mask, float("-inf"))
+                    probs = softmax(probs, dim=-1)
+
+                # top_k narrows the pool first, top_p then truncates it, which
+                # is the order the two knobs are defined in. They are separate
+                # statements (not else-if) so passing both applies both.
                 if top_p:
                     sorted_probs, indices = torch.sort(probs, dim=-1, descending=True)
                     cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
@@ -369,25 +392,9 @@ class TransformerLM(nn.Module):
                     # indices is 1-D (probs has no batch dimension), so the
                     # gather yields the sampled token id directly.
                     next_token_id = indices[sampled_indices]
-                elif top_k:
-                    topk_values, _ = torch.topk(
-                        probs,
-                        min(top_k, probs.size(-1)),
-                    )
-                    # Get the score of the kth item that we kept---items with lower scores should be masked.
-                    # probs is 1-D here, so the k-th value is topk_values[-1];
-                    # indexing it as [:, -1] raises IndexError.
-                    threshold = topk_values[-1]
-                    topk_mask = probs < threshold
-                    # masked_fill returns a new tensor: without rebinding, the
-                    # top-k filter has no effect at all.
-                    probs = probs.masked_fill(topk_mask, float("-inf"))
-                    norm_probs = softmax(probs, dim=-1)
-                    next_token_id = torch.multinomial(norm_probs, 1)
                 else:
-                    # Neither filter given: plain sampling from the model
-                    # distribution. Without this branch the loop appends
-                    # nothing and returns the prompt unchanged.
+                    # No top_p: sample from probs as it stands, which is the
+                    # plain distribution when top_k was not given either.
                     next_token_id = torch.multinomial(probs, 1)
 
                 tokenize_ids = torch.cat([tokenize_ids, next_token_id], dim=-1)
