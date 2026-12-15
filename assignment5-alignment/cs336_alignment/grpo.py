@@ -300,7 +300,7 @@ def train_grpo(args):
 
                     logger.info(f'TRAIN | grpo_step: {grpo_step}, reply_epoch: {reply_epoch}, train_step: {train_step}, micro_step: {micro_step}, loss = {loss:.4f}')
                 
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                gradient_clip(model)
                 optimizer.step()
                 optimizer.zero_grad()
 

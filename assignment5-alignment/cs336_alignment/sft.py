@@ -148,7 +148,7 @@ def sft_train(args):
         
         del tokenizations
         torch.cuda.empty_cache()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+        gradient_clip(model)
         optimizer.step()
         optimizer.zero_grad()
         lr_scheduler.step()
