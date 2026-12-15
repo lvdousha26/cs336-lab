@@ -6,6 +6,14 @@ They need no fixtures: each one builds a small corpus in a tmp dir.
 from .adapters import run_train_bpe
 
 
+def test_pretokenization_example_reads_only_when_called(tmp_path):
+    from cs336_basics.pretokenization_example import example
+
+    path = tmp_path / "example.txt"
+    path.write_bytes(b"one<|endoftext|>two")
+    example(str(path), 2)
+
+
 def _recount_reference(pre_freq, num_merges):
     """Correct BPE by construction: recount every adjacent pair from scratch
     after each merge, so it cannot drift the way incremental bookkeeping can."""

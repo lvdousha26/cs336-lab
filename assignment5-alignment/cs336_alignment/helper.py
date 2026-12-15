@@ -3,9 +3,11 @@ import transformers
 import logging
 import sys
 from jaxtyping import Int, Float
-from vllm.model_executor import set_random_seed as vllm_set_random_seed
-from vllm import LLM, SamplingParams
+from typing import TYPE_CHECKING
 from unittest.mock import patch
+
+if TYPE_CHECKING:
+    from vllm import LLM
 
 def tokenize_prompt_and_output(
     prompt_strs: list[str], 
@@ -59,7 +61,7 @@ def get_response_log_probs(
 ) -> dict[str, torch.Tensor]:
     logits = model(input_ids).logits
     log_softmax = torch.log_softmax(logits, dim=-1) # [bs, seq, vocab_size]
-    log_probs = torch.gather(input=log_softmax, index=labels[..., None], dim=-1).squeeze()
+    log_probs = torch.gather(input=log_softmax, index=labels[..., None], dim=-1).squeeze(-1)
     token_entropy = compute_entropy(logits=logits) if return_token_entropy else None
 
     return_data = {
@@ -126,7 +128,7 @@ def log_generations(
 
 def load_policy_into_vllm_instance(
     policy: transformers.PreTrainedModel, 
-    llm: LLM
+    llm: "LLM"
 ):
     state_dict = policy.state_dict()
     # llm_model = llm.llm_engine.engine_core.driver_worker.model_runner.model
@@ -142,6 +144,9 @@ def init_vllm(model_id: str, device: str, seed: int, gpu_memory_utilization: flo
     """ Start the inference process, here we use vLLM to hold a model 
     on a GPU separate from the policy.
     """
+
+    from vllm import LLM
+    from vllm.model_executor import set_random_seed as vllm_set_random_seed
 
     vllm_set_random_seed(seed)
 
@@ -162,23 +167,7 @@ def init_vllm(model_id: str, device: str, seed: int, gpu_memory_utilization: flo
 
 
 def gradient_clip(model: torch.nn.Module):
-    # grads = [p.grad.data.flatten() for p in model.parameters() if p.grad is not None]
-    # l2_norm = torch.concat(grads).norm()
-
-    l2_norm = 0.0
-    for p in model.parameters():
-        if p.grad is not None:
-            param_norm = p.grad.data.norm(2)
-            total_norm += param_norm.item() ** 2
-    l2_norm = total_norm ** 0.5
-
-    max_l2_norm = 1.0
-    if l2_norm > max_l2_norm:
-        clip_coef = max_l2_norm / (l2_norm + 1e-6)
-        for p in model.parameters():
-            if p.grad is None:
-                continue
-            p.grad.mul_(clip_coef)
+    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
 
 
 def get_logger(log_path: str) -> logging.Logger:
